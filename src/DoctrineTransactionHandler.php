@@ -12,13 +12,24 @@ final class DoctrineTransactionHandler implements TransactionHandler
 {
     private EntityManagerInterface $em;
 
-    public function __construct(EntityManagerInterface $em)
+    /** @var null|\Closure():EntityManagerInterface */
+    private ?\Closure $entityManagerFactory;
+
+    /**
+     * @param null|callable():EntityManagerInterface $entityManagerFactory Produces a working entity manager
+     *        after doctrine has closed the current one, e.g. `fn() => $registry->resetManager()`.
+     */
+    public function __construct(EntityManagerInterface $em, ?callable $entityManagerFactory = null)
     {
         $this->em = $em;
+        $this->entityManagerFactory =
+            null === $entityManagerFactory ? null : \Closure::fromCallable($entityManagerFactory);
     }
 
     public function begin(): void
     {
+        $this->reopenEntityManager();
+
         $this->getEntityManager()->beginTransaction();
     }
 
@@ -43,13 +54,19 @@ final class DoctrineTransactionHandler implements TransactionHandler
 
     public function rollback(): void
     {
-        $this->clear();
-        $this->getEntityManager()->rollback();
+        try {
+            if ($this->isTransactionActive()) {
+                $this->getEntityManager()->rollback();
+            }
+        } finally {
+            $this->clear();
+            $this->reopenEntityManager();
+        }
     }
 
     public function clear(): void
     {
-        if (!$this->getEntityManager()->getConnection()->isTransactionActive()) {
+        if (!$this->isTransactionActive()) {
             $this->getEntityManager()->clear();
         }
     }
@@ -72,5 +89,36 @@ final class DoctrineTransactionHandler implements TransactionHandler
     private function getEntityManager(): EntityManagerInterface
     {
         return $this->em;
+    }
+
+    private function isTransactionActive(): bool
+    {
+        return $this->getEntityManager()->getConnection()->isTransactionActive();
+    }
+
+    private function reopenEntityManager(): void
+    {
+        if (null === $this->entityManagerFactory || $this->getEntityManager()->isOpen()) {
+            return;
+        }
+
+        $this->em = $this->createEntityManager();
+    }
+
+    private function createEntityManager(): EntityManagerInterface
+    {
+        $em = ($this->entityManagerFactory)();
+
+        if (!$em instanceof EntityManagerInterface) {
+            throw new \RuntimeException(
+                sprintf('Entity manager factory must return an instance of %s.', EntityManagerInterface::class)
+            );
+        }
+
+        if (!$em->isOpen()) {
+            throw new \RuntimeException('Entity manager factory returned a closed entity manager.');
+        }
+
+        return $em;
     }
 }
